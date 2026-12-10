@@ -39,6 +39,10 @@ spec:
     - jsonPath: ".spec.auth.mode"
       name: "Auth"
       type: "string"
+    - jsonPath: ".spec.worktreeCleanup.mode"
+      name: "Worktree Cleanup"
+      priority: 1
+      type: "string"
     - jsonPath: ".status.phase"
       name: "Phase"
       type: "string"
@@ -73,6 +77,52 @@ spec:
               statefulSet:
                 description: "The StatefulSet whose pods are this set’s environments."
                 type: "string"
+              worktreeCleanup:
+                description: "t3's server-wide worktree cleanup rule on every environment of the set, for each project there without a rule of its own. Absent: left alone, or cleared if the operator set it before. See README.md, Worktree cleanup."
+                properties:
+                  mode:
+                    description: "Off: no worktree is removed. Custom: removed by rules."
+                    enum:
+                    - "Off"
+                    - "Custom"
+                    type: "string"
+                  rules:
+                    description: "Custom only. A worktree goes when any rule applies; keepWhen says which local changes keep it anyway. Each rule left out is off."
+                    properties:
+                      afterDays:
+                        description: "Remove a worktree once its thread has been inactive this many days."
+                        maximum: 3650
+                        minimum: 1
+                        type: "integer"
+                      keepWhen:
+                        default: "uncommitted-changes"
+                        description: "Which local changes keep a worktree that a rule would remove: any local files, uncommitted changes, or edited tracked files."
+                        enum:
+                        - "any-local-files"
+                        - "uncommitted-changes"
+                        - "tracked-changes"
+                        type: "string"
+                      onDelete:
+                        description: "Remove a worktree when its thread is deleted."
+                        type: "boolean"
+                      onMerge:
+                        description: "Remove a worktree whose pull request is merged and whose commits are in the default branch."
+                        type: "boolean"
+                      settledAfterDays:
+                        description: "Remove a worktree this many days after its thread settles. 0: at the next cleanup."
+                        maximum: 3650
+                        minimum: 0
+                        type: "integer"
+                      unchanged:
+                        description: "Remove a worktree with no commits beyond the default branch."
+                        type: "boolean"
+                    type: "object"
+                required:
+                - "mode"
+                type: "object"
+                x-kubernetes-validations:
+                - message: "rules apply only to mode Custom"
+                  rule: "self.mode == 'Custom' || !has(self.rules)"
             required:
             - "statefulSet"
             type: "object"

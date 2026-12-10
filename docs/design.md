@@ -30,8 +30,8 @@ on them.
 ## Scope
 
 v1 manages projects (clone, register, settings, overrides, removal), their
-scheduled tasks, workflow files, and each environment's readiness. Out of
-scope for v1:
+scheduled tasks, workflow files, the worktree cleanup rule of each set, and
+each environment's readiness. Out of scope for v1:
 
 - **Deleting checkouts from disk.** t3 has no API for it. Removal unregisters
   or archives the project, and the files stay.
@@ -81,6 +81,7 @@ mutations for `t3 project add`.
 | Check whether a checkout has files | RPC | `projects.listEntries` | `filesystem:read` |
 | Project setting overrides | RPC | `server.updateSettings` (`projectSettingsOverrides`) | `settings:write` |
 | Scheduled tasks | RPC | `scheduledTasks.upsert` / `.delete` | `orchestration:operate` |
+| Server-wide worktree cleanup rule | RPC | `server.getConfig` (`settings.worktreeCleanup`) / `server.updateSettings` (`worktreeCleanup`) | `orchestration:read` / `settings:write` |
 | Whether workflows are on | RPC | `server.getConfig` (`settings.workflowsEnabled`) | `orchestration:read` |
 | Turn workflows on or off | RPC | `server.updateSettings` (`workflowsEnabled`) | `settings:write` |
 | Workflow files, as loaded | RPC | `workflows.getDefinition` | `filesystem:read` |
@@ -233,7 +234,18 @@ Each pass:
    `status.tasks`.
 4. **Workflows**, after projects, since a workflow can wait for its
    projects. See [Workflows](#workflows).
-5. **Readiness.** For each environment, `content-ready` is true when no
+5. **Worktree cleanup.** For each ready environment of a set with
+   `worktreeCleanup`, read t3's server-wide `worktreeCleanup` and write the
+   set's rule if it differs. Every rule is written out, not only the ones the
+   spec names: t3 merges a `custom` patch into the rules it has, so a rule
+   left out would keep what the app last set. A set without the field leaves
+   the setting alone, except on the environments its status records as
+   `managesWorktreeCleanup`, where it writes `null` (back to the rules in
+   `storageCleanup`) and drops the record. A pod that isn't ready keeps its
+   record until it is. t3 runs the cleanup itself, hourly, and a project's
+   own rule (`projectSettingsOverrides[id].worktreeCleanup`) wins over this
+   one.
+6. **Readiness.** For each environment, `content-ready` is true when no
    project placed there is still on its way: `Waiting`, or `Cloning` for up to
    15 minutes. An `Error` does not hold the gate: it's in status for a person
    to fix, and holding the gate on it would stall every later rollout. A
@@ -249,8 +261,11 @@ Each pass:
   `Waiting`, `Deleting`), a `Ready` condition, the source's hash, and
   `environments[]` (each with `phase`, `message`, the `name@version`s t3
   loaded, t3's `problems`, and its unfinished runs).
-- **T3EnvironmentSet:** each environment's readiness and projects, and
-  `managesWorkflows` where the operator turned t3's workflows on.
+- **T3EnvironmentSet:** each environment's readiness and projects,
+  `managesWorkflows` where the operator turned t3's workflows on, and
+  `managesWorktreeCleanup` where it set the worktree cleanup rule. A rule t3
+  refuses makes the set `Degraded`, with the reason in the environment's
+  `message`.
 
 `kubectl -n t3code get t3projects,t3workflows,t3environmentsets` shows them.
 Status is written only when it changes.

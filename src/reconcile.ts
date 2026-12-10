@@ -12,6 +12,7 @@ import type { Clones } from './clones.ts';
 import type { Environment, Kube, Resource } from './kube.ts';
 import { matches, type LabelSelector } from './selector.ts';
 import type { T3, T3Project } from './t3.ts';
+import { syncWorktreeCleanup, type WorktreeCleanupSpec } from './worktreeCleanup.ts';
 
 export const FINALIZER = 't3code.derfred.com/cleanup';
 // Re-apply unchanged specs this often, to repair edits made in the t3 UI.
@@ -120,8 +121,14 @@ export interface ProjectStatus {
 
 export type ProjectResource = Resource<ProjectSpec, ProjectStatus>;
 export type EnvironmentSetResource = Resource<
-  { readonly statefulSet: string; readonly auth?: AuthSpec },
-  { readonly environments?: ReadonlyArray<{ readonly name: string; readonly managesWorkflows?: boolean }> }
+  { readonly statefulSet: string; readonly auth?: AuthSpec; readonly worktreeCleanup?: WorktreeCleanupSpec },
+  {
+    readonly environments?: ReadonlyArray<{
+      readonly name: string;
+      readonly managesWorkflows?: boolean;
+      readonly managesWorktreeCleanup?: boolean;
+    }>;
+  }
 >;
 
 // What one pass observed: every set with its environments (null when its
@@ -879,9 +886,10 @@ export function holdsGate(p: Placed, now: Date): boolean {
   return p.cloningSince === null || now.getTime() - Date.parse(p.cloningSince) < CLONE_GATE_MS;
 }
 
-// Sets each environment's content-ready gate and the set's status.
-// `managesWorkflows` says where the operator turned t3's workflows on
-// (workflows.ts), which the status keeps from pass to pass.
+// Sets each environment's content-ready gate, its worktree cleanup rule
+// (worktreeCleanup.ts) and the set's status. `managesWorkflows` says where
+// the operator turned t3's workflows on (workflows.ts); the status keeps
+// that, and where it set the cleanup rule, from pass to pass.
 export async function reconcileEnvironmentSet(
   deps: Deps,
   cr: EnvironmentSetResource,
@@ -898,8 +906,22 @@ export async function reconcileEnvironmentSet(
     return;
   }
   const now = deps.now();
+  const previous = new Map((cr.status?.environments ?? []).map((e) => [e.name, e]));
   const environments = [];
+  const problems: string[] = [];
   for (const env of set.environments) {
+    // A pod that isn't ready keeps its record, and is brought in line once
+    // it is; a pod that is gone takes its record with it.
+    let managesWorktreeCleanup = previous.get(env.name)?.managesWorktreeCleanup === true;
+    let worktreeCleanupError: string | null = null;
+    if (env.ready) {
+      try {
+        managesWorktreeCleanup = await syncWorktreeCleanup(deps.t3(env.name), cr.spec.worktreeCleanup, managesWorktreeCleanup);
+      } catch (error) {
+        worktreeCleanupError = `worktree cleanup: ${errorMessage(error)}`;
+        problems.push(`${env.name}: ${worktreeCleanupError}`);
+      }
+    }
     const placed = projects.get(env.name) ?? [];
     const pending = placed.filter((p) => holdsGate(p, now)).map((p) => p.project);
     const contentReady = pending.length === 0;
@@ -916,11 +938,14 @@ export async function reconcileEnvironmentSet(
       contentReady,
       projects: placed.map((p) => ({ name: p.project, phase: p.phase })),
       ...(managesWorkflows(env.name) ? { managesWorkflows: true } : {}),
+      ...(managesWorktreeCleanup ? { managesWorktreeCleanup: true } : {}),
+      ...(worktreeCleanupError ? { message: worktreeCleanupError } : {}),
     });
   }
   await writeStatus(deps, 't3environmentsets', cr, {
-    phase: environments.every((e) => e.ready && e.contentReady) ? 'Ready' : 'Progressing',
-    message: null,
+    phase:
+      problems.length > 0 ? 'Degraded' : environments.every((e) => e.ready && e.contentReady) ? 'Ready' : 'Progressing',
+    message: problems[0] ?? null,
     environments,
   });
 }

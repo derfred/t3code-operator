@@ -38,6 +38,8 @@ class FakeT3 implements T3 {
   clones = new Map<string, CloneSnapshot>();
   deletedIds = new Set<string>();
   overrides: Record<string, unknown> = {};
+  // The server-wide worktreeCleanup setting, as getConfig returns it.
+  worktreeCleanup: unknown = null;
   tasks = new Map<string, Record<string, unknown>>();
   // sourceControl.cloneRepository: held clones answer only when finished.
   holdRepositoryClones = false;
@@ -125,8 +127,11 @@ class FakeT3 implements T3 {
         // without directoryPath, can stay empty after a clone starts over.
         if (payload.directoryPath !== '') return { entries: [] };
         return { entries: Array.from({ length: this.files.get(payload.cwd) ?? 0 }, () => ({})) };
+      case 'server.getConfig':
+        return { settings: { worktreeCleanup: this.worktreeCleanup } };
       case 'server.updateSettings':
         Object.assign(this.overrides, payload.patch.projectSettingsOverrides);
+        if ('worktreeCleanup' in payload.patch) this.worktreeCleanup = payload.patch.worktreeCleanup;
         return {};
       case 'scheduledTasks.upsert':
         this.tasks.set(payload.id, payload);
@@ -702,6 +707,90 @@ describe('reconcileEnvironmentSet', () => {
     const { deps, kube } = setup();
     await reconcileEnvironmentSet(deps, setCr, { name: 'bugzoo', labels: {}, environments: null }, new Map());
     assert.equal(kube.lastStatus().message, 'StatefulSet t3code-bugzoo not found');
+  });
+
+  describe('worktreeCleanup', () => {
+    const custom: EnvironmentSetResource['spec']['worktreeCleanup'] = {
+      mode: 'Custom',
+      rules: { afterDays: 14, settledAfterDays: 0, onMerge: true },
+    };
+    const t3Custom = {
+      mode: 'custom',
+      rules: {
+        worktreeKeepWhen: 'uncommitted-changes',
+        worktreeAfterDays: 14,
+        worktreeSettledAfterDays: 0,
+        worktreeOnMerge: true,
+        worktreeOnDelete: false,
+        worktreeUnchanged: false,
+      },
+    };
+    const withCleanup = (worktreeCleanup: EnvironmentSetResource['spec']['worktreeCleanup'], status?: any): EnvironmentSetResource => ({
+      ...setCr,
+      spec: { ...setCr.spec, ...(worktreeCleanup ? { worktreeCleanup } : {}) },
+      ...(status ? { status } : {}),
+    });
+    const two = (): PlacedSet => ({ name: 'bugzoo', labels: {}, environments: [env('bugzoo-0'), env('bugzoo-1', { ready: false })] });
+
+    it('sets every rule on each ready environment, and records where it did', async () => {
+      const { deps, kube, server } = setup();
+      await reconcileEnvironmentSet(deps, withCleanup(custom), two(), new Map());
+      assert.deepEqual(server('bugzoo-0').worktreeCleanup, t3Custom);
+      // Not ready: not called, and not recorded until it is.
+      assert.deepEqual(server('bugzoo-1').calls, []);
+      assert.deepEqual(
+        kube.lastStatus().environments.map((e: any) => [e.name, e.managesWorktreeCleanup ?? false]),
+        [['bugzoo-0', true], ['bugzoo-1', false]],
+      );
+    });
+
+    it('turns cleanup off with mode Off', async () => {
+      const { deps, server } = setup();
+      await reconcileEnvironmentSet(deps, withCleanup({ mode: 'Off' }), two(), new Map());
+      assert.deepEqual(server('bugzoo-0').worktreeCleanup, { mode: 'off' });
+    });
+
+    it('leaves a setting that matches alone, and undoes an edit made in the UI', async () => {
+      const { deps, server } = setup();
+      server('bugzoo-0').worktreeCleanup = t3Custom;
+      await reconcileEnvironmentSet(deps, withCleanup(custom), two(), new Map());
+      assert.deepEqual(server('bugzoo-0').methods(), ['server.getConfig']);
+
+      server('bugzoo-0').worktreeCleanup = { ...t3Custom, rules: { ...t3Custom.rules, worktreeAfterDays: 3 } };
+      await reconcileEnvironmentSet(deps, withCleanup(custom), two(), new Map());
+      assert.deepEqual(server('bugzoo-0').worktreeCleanup, t3Custom);
+    });
+
+    it('leaves the setting alone without the field, unless it set it before: then it clears it', async () => {
+      const { deps, kube, server } = setup();
+      server('bugzoo-0').worktreeCleanup = { mode: 'off' };
+      await reconcileEnvironmentSet(deps, withCleanup(undefined), two(), new Map());
+      assert.deepEqual(server('bugzoo-0').calls, []);
+      assert.deepEqual(server('bugzoo-0').worktreeCleanup, { mode: 'off' });
+
+      const status = { environments: [{ name: 'bugzoo-0', managesWorktreeCleanup: true }, { name: 'bugzoo-1', managesWorktreeCleanup: true }] };
+      await reconcileEnvironmentSet(deps, withCleanup(undefined, status), two(), new Map());
+      assert.equal(server('bugzoo-0').worktreeCleanup, null);
+      // bugzoo-1 isn't ready: it keeps its record, and is cleared once it is.
+      assert.deepEqual(
+        kube.lastStatus().environments.map((e: any) => [e.name, e.managesWorktreeCleanup ?? false]),
+        [['bugzoo-0', false], ['bugzoo-1', true]],
+      );
+    });
+
+    it('reports a failure on the environment and the set, and keeps its record', async () => {
+      const { deps, kube, server } = setup();
+      server('bugzoo-0').call = async () => {
+        throw new Error('HTTP 400');
+      };
+      const status = { environments: [{ name: 'bugzoo-0', managesWorktreeCleanup: true }] };
+      await reconcileEnvironmentSet(deps, withCleanup(custom, status), two(), new Map());
+      const last = kube.lastStatus();
+      assert.equal(last.phase, 'Degraded');
+      assert.equal(last.message, 'bugzoo-0: worktree cleanup: HTTP 400');
+      assert.equal(last.environments[0].managesWorktreeCleanup, true);
+      assert.equal(last.environments[0].message, 'worktree cleanup: HTTP 400');
+    });
   });
 });
 
