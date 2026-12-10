@@ -132,6 +132,27 @@ export async function run({ api, t3, podIP, remote, workspace, exec, replaceFile
   await until('the changed override in t3', 10_000, async () => (await overrideOf(t3, 'k8s-e2e'))?.branchNamePrefix === 'changed/');
   step(`a spec change reached t3 in ${Date.now() - started}ms`);
 
+  // The set's worktree cleanup rule becomes t3's server-wide one, with every
+  // rule spelled out, and is cleared again once the field is removed.
+  const worktreeCleanup = async () => ((await t3.call('server.getConfig', {})) as any).settings.worktreeCleanup;
+  api.patch(sets, 'e2e', { spec: { worktreeCleanup: { mode: 'Custom', rules: { afterDays: 14, onMerge: true } } } });
+  const rule = await until('the worktree cleanup rule in t3', 10_000, async () => {
+    const current = await worktreeCleanup();
+    return current?.mode === 'custom' ? current : undefined;
+  });
+  assert.deepEqual(rule.rules, {
+    worktreeKeepWhen: 'uncommitted-changes',
+    worktreeAfterDays: 14,
+    worktreeSettledAfterDays: null,
+    worktreeOnMerge: true,
+    worktreeOnDelete: false,
+    worktreeUnchanged: false,
+  });
+  await until('managesWorktreeCleanup in status', 10_000, () => api.get(sets, 'e2e')?.status?.environments?.[0]?.managesWorktreeCleanup === true);
+  api.patch(sets, 'e2e', { spec: { worktreeCleanup: null } });
+  await until('the worktree cleanup rule to be cleared', 10_000, async () => (await worktreeCleanup()) === null);
+  step('a T3EnvironmentSet worktreeCleanup reached t3, and removing it cleared it');
+
   // Session auth: the pod issues the operator its token (exec, `t3 auth
   // session issue`). The file is no longer read: a token t3 refuses there
   // changes nothing.

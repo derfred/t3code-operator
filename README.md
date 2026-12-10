@@ -68,6 +68,9 @@ spec:
   statefulSet: t3code-team          # its pods are this set's environments, see below
   # auth:                           # see Auth
   #   mode: File                    # File (default) | Session
+  # worktreeCleanup:                # see Worktree cleanup
+  #   mode: Custom                  # Off | Custom
+  #   rules: { afterDays: 14, onMerge: true }
 ---
 apiVersion: t3code.derfred.com/v1alpha1
 kind: T3Project
@@ -198,6 +201,43 @@ spec:
 - **Worktree threads** get a worktree of every repository (of none, above
   eight, until you choose); a task names the ones it wants in
   `workspaceStrategy`: `{type: worktree, baseRef: main, repositories: [{path: /workspace/shop/api}]}`.
+
+## Worktree cleanup
+
+t3 removes worktrees by rules it checks every hour: Settings → Storage →
+Cleanup in the app. A T3EnvironmentSet's `worktreeCleanup` sets that rule on
+each of its pods, for every project there without a rule of its own:
+
+```yaml
+apiVersion: t3code.derfred.com/v1alpha1
+kind: T3EnvironmentSet
+metadata:
+  name: team
+  namespace: t3code
+spec:
+  statefulSet: t3code-team
+  worktreeCleanup:
+    mode: Custom                    # Off: no worktree is removed | Custom: by rules
+    rules:                          # each rule left out is off
+      afterDays: 14                 # its thread inactive this many days
+      settledAfterDays: 2           # this many days after its thread settles (0: at the next cleanup)
+      onMerge: true                 # its pull request merged, its commits in the default branch
+      onDelete: true                # its thread deleted
+      unchanged: false              # no commits beyond the default branch
+      keepWhen: uncommitted-changes # kept anyway with: any-local-files | uncommitted-changes (default) | tracked-changes
+```
+
+- **Ownership.** With `worktreeCleanup` present the set owns the rule, and an
+  edit in the app is undone on the next pass. Without it the rule is left
+  alone. If the operator set it before, it clears it, and the pods fall back
+  to the rules under Settings → Storage.
+- **Per project.** A project's own rule wins: a T3Project sets one in
+  `spec.settings.worktreeCleanup`, in t3's spelling (`{mode: custom, rules:
+  {worktreeAfterDays: 3, worktreeOnMerge: true}}`). That one goes to every
+  environment the project is on.
+- **Status.** Each environment where the operator set the rule has
+  `managesWorktreeCleanup: true`. A rule t3 refuses turns the set `Degraded`,
+  with t3's reason in the environment's `message`.
 
 ## Workflows
 

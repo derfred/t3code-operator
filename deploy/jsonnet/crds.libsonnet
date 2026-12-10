@@ -111,11 +111,40 @@ local task = {
             ttl: string('Session only: how long a token lives, such as 7d (s, m, h or d). Renewed halfway. Default 7d.') { pattern: '^[1-9][0-9]*[smhd]$' },
           },
         },
+        worktreeCleanup: {
+          type: 'object',
+          description: "t3's server-wide worktree cleanup rule on every environment of the set, for each project there without a rule of its own. Absent: left alone, or cleared if the operator set it before. See README.md, Worktree cleanup.",
+          required: ['mode'],
+          'x-kubernetes-validations': [{
+            rule: "self.mode == 'Custom' || !has(self.rules)",
+            message: 'rules apply only to mode Custom',
+          }],
+          properties: {
+            mode: enum(['Off', 'Custom'], description='Off: no worktree is removed. Custom: removed by rules.'),
+            rules: {
+              type: 'object',
+              description: 'Custom only. A worktree goes when any rule applies; keepWhen says which local changes keep it anyway. Each rule left out is off.',
+              properties: {
+                keepWhen: enum(
+                  ['any-local-files', 'uncommitted-changes', 'tracked-changes'],
+                  default='uncommitted-changes',
+                  description='Which local changes keep a worktree that a rule would remove: any local files, uncommitted changes, or edited tracked files.',
+                ),
+                afterDays: { type: 'integer', minimum: 1, maximum: 3650, description: 'Remove a worktree once its thread has been inactive this many days.' },
+                settledAfterDays: { type: 'integer', minimum: 0, maximum: 3650, description: 'Remove a worktree this many days after its thread settles. 0: at the next cleanup.' },
+                onMerge: { type: 'boolean', description: 'Remove a worktree whose pull request is merged and whose commits are in the default branch.' },
+                onDelete: { type: 'boolean', description: 'Remove a worktree when its thread is deleted.' },
+                unchanged: { type: 'boolean', description: 'Remove a worktree with no commits beyond the default branch.' },
+              },
+            },
+          },
+        },
       },
     },
     [
       { name: 'StatefulSet', type: 'string', jsonPath: '.spec.statefulSet' },
       { name: 'Auth', type: 'string', jsonPath: '.spec.auth.mode' },
+      { name: 'Worktree Cleanup', type: 'string', jsonPath: '.spec.worktreeCleanup.mode', priority: 1 },
     ],
   ),
 
