@@ -83,9 +83,10 @@ spec:
     matchLabels: { tier: team }
   # path: /workspace/my-app         # default /workspace/<name>
   project:                          # t3 project.update fields
-    defaultThreadEnvMode: worktree
-    autoPull: true
-  settings:                         # the project's t3 setting overrides, as a whole
+    pinned: true
+  settings:                         # the project's t3 setting overrides, as a whole:
+    defaultThreadEnvMode: worktree  # these replace what `project` sets of them
+    defaultAutoPull: true
     branchNamePrefix: agent/
   # deletionPolicy: Archive         # Archive | Delete | Retain
   tasks:
