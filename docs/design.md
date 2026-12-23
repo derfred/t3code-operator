@@ -112,12 +112,26 @@ comes from (`spec.auth.mode`; [src/auth.ts](../src/auth.ts)):
 - **`Session`**: the operator has each pod issue it a token. It runs `t3 auth
   session issue` in the t3 container, over pods/exec. Upstream t3 signs those
   tokens with a key in the pod's own data directory, so the token is per pod,
-  not per set. It is kept in memory only. On a restart the operator issues
-  new ones and revokes what's left under its subject (`t3code-operator`), so
-  nothing needs to be stored and nothing piles up in t3. A token is renewed
-  halfway through its `ttl`, for a new pod UID, and on a 401 (unless it's
-  under a minute old: issuing again won't help then, and every call would
-  exec).
+  not per set. It is kept in memory only. A token is renewed when its
+  scopes change, halfway through its `ttl`, for a new pod UID, and on a 401
+  (unless it's under a minute old).
+
+[Scope selection](../src/scopes.ts) uses the same lists of projects and
+workflows as the rest of the pass. It takes the union for a whole set before
+placement. A selector change can leave work on a former target, so the plan
+also accounts for status entries on the set's current pods. For example,
+removing a workflow file needs `terminal:operate` until the last run finishes.
+Checking for remaining files and turning workflows off only needs
+`filesystem:read`, `orchestration:read` and `settings:write`.
+
+The first call needing a token issues one with explicit scopes. An empty
+scope list must never reach `t3 auth session issue`, which would grant the
+standard client permissions. At the end of the pass the operator revokes
+older sessions under its subject (`t3code-operator`), including leftovers
+from before a restart, or retires the cached session if no grant is needed.
+Revocation closes the session's sockets, so a pod with a running
+`sourceControl.cloneRepository` waits until the clone ends and triggers
+another pass. Failed revocations are retried on later passes.
 
 In both modes, a 401 gets the token once more (the file read again, or a new
 session) and the call is retried once. The cost of `Session` is the

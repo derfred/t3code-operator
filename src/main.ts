@@ -21,6 +21,7 @@ import {
   type PlacedSet,
   type ProjectResource,
 } from './reconcile.ts';
+import { sessionScopes, type Scope } from './scopes.ts';
 import { makeT3, type T3 } from './t3.ts';
 import { Trigger, watch } from './watch.ts';
 import { PLURAL as WORKFLOWS, reconcileWorkflow, WorkflowHosts, type WorkflowResource } from './workflows.ts';
@@ -69,11 +70,11 @@ async function pass(): Promise<boolean> {
   // watches its own copy and switches over the same way.
   const files = new Map<string, Credentials>();
   // environment (pod) -> the set it belongs to, for its credentials.
-  const setOf = new Map<string, { readonly statefulSet: string; readonly auth: AuthSpec }>();
+  const setOf = new Map<string, { readonly statefulSet: string; readonly auth: AuthSpec; readonly scopes: Scope[] }>();
   const credentialsFor = (environment: string, uid: string): Credentials => {
     const set = setOf.get(environment);
     if (!set) throw new Error(`environment ${environment} belongs to no StatefulSet`);
-    if (set.auth.mode === 'Session') return sessions.credentials({ name: environment, uid }, set.auth);
+    if (set.auth.mode === 'Session') return sessions.credentials({ name: environment, uid }, set.auth, set.scopes);
     let file = files.get(set.statefulSet);
     if (!file) files.set(set.statefulSet, (file = fileCredentials(tokenDir, set.statefulSet)));
     return file;
@@ -81,10 +82,14 @@ async function pass(): Promise<boolean> {
   const clients = new Map<string, T3>();
   try {
     const setResources = await kube.list<EnvironmentSetResource>('t3environmentsets');
+    const projects = await kube.list<ProjectResource>('t3projects');
+    const workflows = await listWorkflows();
     const sets: PlacedSet[] = [];
     for (const set of setResources) {
       const environments = await kube.statefulSetEnvironments(set.spec.statefulSet);
-      for (const env of environments ?? []) setOf.set(env.name, { statefulSet: set.spec.statefulSet, auth: set.spec.auth ?? {} });
+      const auth = set.spec.auth ?? {};
+      const scopes = auth.mode === 'Session' ? sessionScopes(set, environments ?? [], projects, workflows) : [];
+      for (const env of environments ?? []) setOf.set(env.name, { statefulSet: set.spec.statefulSet, auth, scopes });
       sets.push({
         name: set.metadata.name,
         labels: set.metadata.labels ?? {},
@@ -118,7 +123,7 @@ async function pass(): Promise<boolean> {
 
     // environment -> the projects placed there, for the readiness gates.
     const placed = new Map<string, Placed[]>();
-    for (const project of await kube.list<ProjectResource>('t3projects')) {
+    for (const project of projects) {
       let statuses;
       try {
         statuses = await reconcileProject(deps, project, world);
@@ -139,7 +144,7 @@ async function pass(): Promise<boolean> {
     const hosts = new WorkflowHosts(deps, managed);
     const projectReady = (env: string, project: string) => (placed.get(env) ?? []).some((p) => p.project === project && p.phase === 'Ready');
     const holders = new Set<string>();
-    for (const workflow of await listWorkflows()) {
+    for (const workflow of workflows) {
       let held: ReadonlyArray<string>;
       try {
         held = await reconcileWorkflow(deps, workflow, world, hosts, projectReady);
@@ -156,6 +161,14 @@ async function pass(): Promise<boolean> {
         await reconcileEnvironmentSet(deps, set, sets[i]!, placed, (env) => hosts.manages(env));
       } catch (error) {
         log('error', 'T3EnvironmentSet reconcile failed', { name: set.metadata.name, error: String(error) });
+      }
+    }
+    // Revoking a session closes its WebSockets. A clone can outlive a pass
+    // and triggers another one when it finishes.
+    for (const [name, { auth, scopes }] of setOf) {
+      const env = world.environment(name)!;
+      if (auth.mode === 'Session' && env.ready && !clones.running(env.uid)) {
+        await sessions.cleanup(env, auth, scopes);
       }
     }
     return [...placed.values()].some((list) => list.some((p) => p.phase === 'Cloning'));
