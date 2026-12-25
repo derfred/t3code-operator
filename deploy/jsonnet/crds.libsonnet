@@ -107,7 +107,7 @@ local task = {
               default='File',
               description='File: the token in the operator’s token file for this StatefulSet, which the pods accept through `t3 serve --auth-token-file` (the derfred/t3code fork). Session: each pod issues the operator a token with `t3 auth session issue`, run in it through pods/exec (any t3; the operator needs the pods/exec Role).',
             ),
-            container: string('Session only: the container t3 runs in. Default t3.'),
+            container: string('For Session, and for links: the container t3 runs in. Default t3.'),
             ttl: string('Session only: how long a token lives, such as 7d (s, m, h or d). Renewed halfway. Default 7d.') { pattern: '^[1-9][0-9]*[smhd]$' },
           },
         },
@@ -136,6 +136,23 @@ local task = {
                 onDelete: { type: 'boolean', description: 'Remove a worktree when its thread is deleted.' },
                 unchanged: { type: 'boolean', description: 'Remove a worktree with no commits beyond the default branch.' },
               },
+            },
+          },
+        },
+        linkUrl: string('Where other environments reach this set’s, for links to them: {pod} becomes the pod’s name, as in https://{pod}.example.ts.net. t3 takes plain http only for *.ts.net names and loopback. Absent: no set can link to this one. See README.md, Links.') { pattern: '^https?://[^/?#@]+/?$' },
+        links: {
+          type: 'array',
+          description: 'Links from every environment of this set to those of others, so agents here can work there (t3’s linked environments). One way. Needs the pods/exec Role. Removing an entry removes its links. See README.md, Links.',
+          items: {
+            type: 'object',
+            required: ['environmentSetSelector'],
+            properties: {
+              environmentSetSelector: labelSelector('T3EnvironmentSets to link to, among those with a linkUrl. {}: all of them, and this set’s own other pods if it has one. The first entry that selects a set decides its access.'),
+              access: enum(
+                ['read-only', 'approval-required', 'auto-accept-edits', 'auto', 'full-access'],
+                default='approval-required',
+                description='What agents here may do there: read-only, or the broadest runtime mode.',
+              ),
             },
           },
         },

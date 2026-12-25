@@ -67,6 +67,22 @@ describe('sessionScopes', () => {
     assert.deepEqual(sessionScopes(set, pods, [], [{ ...removed, metadata: { ...deleting, finalizers: [] } }]), []);
   });
 
+  it('reads the environment ID of a set that others link to, and needs nothing for linking', () => {
+    const target = { ...set, spec: { ...set.spec, linkUrl: 'https://{pod}.example.com' } };
+    const from = (selector: object): EnvironmentSetResource => ({
+      metadata: { name: 'from', labels: other.matchLabels },
+      spec: { statefulSet: 'from', links: [{ environmentSetSelector: selector }] },
+    });
+    const linking = from({ matchLabels: { team: 'blue' } });
+    assert.deepEqual(sessionScopes(target, pods, [], [], [target, linking]), [read]);
+    assert.deepEqual(sessionScopes(linking, pods, [], [], [target, linking]), []);
+    assert.deepEqual(sessionScopes(target, pods, [], [], [target, from(other)]), []);
+    assert.deepEqual(sessionScopes(set, pods, [], [], [set, linking]), [], 'no linkUrl');
+    const own = { ...target, spec: { ...target.spec, links: [{ environmentSetSelector: {} }] } };
+    assert.deepEqual(sessionScopes(own, pods, [], [], [own]), [read]);
+    assert.deepEqual(sessionScopes(own, pods.slice(0, 1), [], [], [own]), []);
+  });
+
   it('plans set settings and releases without granting workflow file writes', () => {
     const cleanup = { ...set, spec: { ...set.spec, worktreeCleanup: { mode: 'Off' as const } } };
     assert.deepEqual(sessionScopes(cleanup, pods, [], []), [read, settings]);

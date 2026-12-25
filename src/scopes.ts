@@ -2,6 +2,7 @@
 // A selector can change before the old placement has been cleaned up. Match
 // status by pod name, as the removal paths do, even if the set was renamed.
 import type { Environment } from './kube.ts';
+import { linkRule } from './links.ts';
 import { FINALIZER, type EnvironmentSetResource, type ProjectResource } from './reconcile.ts';
 import { matches } from './selector.ts';
 import type { WorkflowResource } from './workflows.ts';
@@ -19,6 +20,7 @@ export function sessionScopes(
   environments: ReadonlyArray<Environment>,
   projects: ReadonlyArray<ProjectResource>,
   workflows: ReadonlyArray<WorkflowResource>,
+  sets: ReadonlyArray<EnvironmentSetResource> = [],
 ): Scope[] {
   const pods = new Set(environments.map((env) => env.name));
   const scopes = new Set<Scope>();
@@ -36,6 +38,11 @@ export function sessionScopes(
       scopes.add('filesystem:read');
     }
   }
+
+  // Linking to a pod reads its environment ID. The linking side needs no API
+  // call, and a set links to itself only where it has another pod.
+  const linkedFrom = (from: EnvironmentSetResource) => from.metadata.name !== set.metadata.name || environments.length > 1;
+  if (sets.some((from) => linkedFrom(from) && linkRule(from, set))) scopes.add('orchestration:read');
 
   for (const { metadata, spec, status } of projects) {
     if (metadata.deletionTimestamp && !metadata.finalizers?.includes(FINALIZER)) continue;
