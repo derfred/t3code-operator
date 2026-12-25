@@ -11,6 +11,7 @@
 
 import { fileCredentials, Sessions, type AuthSpec, type Credentials } from './auth.ts';
 import { Clones } from './clones.ts';
+import { LinkChecks, reconcileLinks } from './links.ts';
 import { GROUP, KubeError, VERSION, makeKube } from './kube.ts';
 import {
   reconcileEnvironmentSet,
@@ -45,6 +46,8 @@ const log = (level: string, message: string, fields: Record<string, unknown> = {
 const kube = makeKube(namespace);
 // Session auth: the tokens the pods issued, kept from pass to pass.
 const sessions = new Sessions(kube.exec, () => new Date(), (message, fields) => log('info', message, fields));
+// When each environment's links were last looked at.
+const linkChecks = new LinkChecks();
 // The clones of multi-repository projects, which outlive a pass. One that
 // ends runs a pass, which records it.
 const trigger = new Trigger();
@@ -156,6 +159,14 @@ async function pass(): Promise<boolean> {
         await reconcileEnvironmentSet(deps, set, sets[i]!, placed, (env) => hosts.manages(env));
       } catch (error) {
         log('error', 'T3EnvironmentSet reconcile failed', { name: set.metadata.name, error: String(error) });
+      }
+    }
+    // Links last: they take a few execs each, and hold no readiness gate.
+    for (const set of setResources) {
+      try {
+        await reconcileLinks(deps, set, setResources, world, linkChecks, (message, fields) => log('info', message, fields));
+      } catch (error) {
+        log('error', 'links reconcile failed', { name: set.metadata.name, error: String(error) });
       }
     }
     return [...placed.values()].some((list) => list.some((p) => p.phase === 'Cloning'));

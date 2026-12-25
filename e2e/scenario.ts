@@ -240,7 +240,9 @@ workflow("e2e", { version: ${version}, payload: Schema.Struct({}) }, Effect.fn(f
     return env?.phase === 'Error' ? env : undefined;
   });
   assert.match(failed.message, /^clone of .*-missing failed: /);
-  assert.equal(gate(), 'True', 'an Error does not hold the gate');
+  // The same pass writes the Error first and opens the gate, closed while the
+  // clone ran, right after. Held, it would stay closed for CLONE_GATE_MS.
+  await until('the gate to open: an Error does not hold it', 15_000, () => gate() === 'True');
   step(`a failed clone is Error: ${failed.message}`);
 
   api.patch(projects, 'fixme', { spec: { repository: remote } });

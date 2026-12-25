@@ -60,7 +60,7 @@ spec:
                 description: "How the operator authenticates to t3 on these pods. See README.md, Auth."
                 properties:
                   container:
-                    description: "Session only: the container t3 runs in. Default t3."
+                    description: "For Session, and for links: the container t3 runs in. Default t3."
                     type: "string"
                   mode:
                     default: "File"
@@ -74,6 +74,57 @@ spec:
                     pattern: "^[1-9][0-9]*[smhd]$"
                     type: "string"
                 type: "object"
+              linkUrl:
+                description: "Where other environments reach this set’s, for links to them: {pod} becomes the pod’s name, as in https://{pod}.example.ts.net. t3 takes plain http only for *.ts.net names and loopback. Absent: no set can link to this one. See README.md, Links."
+                pattern: "^https?://[^/?#@]+/?$"
+                type: "string"
+              links:
+                description: "Links from every environment of this set to those of others, so agents here can work there (t3’s linked environments). One way. Needs the pods/exec Role. Removing an entry removes its links. See README.md, Links."
+                items:
+                  properties:
+                    access:
+                      default: "approval-required"
+                      description: "What agents here may do there: read-only, or the broadest runtime mode."
+                      enum:
+                      - "read-only"
+                      - "approval-required"
+                      - "auto-accept-edits"
+                      - "auto"
+                      - "full-access"
+                      type: "string"
+                    environmentSetSelector:
+                      description: "T3EnvironmentSets to link to, among those with a linkUrl. {}: all of them, and this set’s own other pods if it has one. The first entry that selects a set decides its access."
+                      properties:
+                        matchExpressions:
+                          items:
+                            properties:
+                              key:
+                                type: "string"
+                              operator:
+                                enum:
+                                - "In"
+                                - "NotIn"
+                                - "Exists"
+                                - "DoesNotExist"
+                                type: "string"
+                              values:
+                                items:
+                                  type: "string"
+                                type: "array"
+                            required:
+                            - "key"
+                            - "operator"
+                            type: "object"
+                          type: "array"
+                        matchLabels:
+                          additionalProperties:
+                            type: "string"
+                          type: "object"
+                      type: "object"
+                  required:
+                  - "environmentSetSelector"
+                  type: "object"
+                type: "array"
               statefulSet:
                 description: "The StatefulSet whose pods are this set’s environments."
                 type: "string"

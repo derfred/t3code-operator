@@ -293,6 +293,28 @@ follows `deletionPolicy`:
 - **A pod that will never come back:** remove the finalizer by hand to let the
   resource go.
 
+## Links
+
+`spec.links` on a T3EnvironmentSet (`src/links.ts`; usage in the README).
+
+- **Declared on the linking set**, because that is where t3 keeps a link: in
+  its database and secret store. The target only says where it is reached
+  (`linkUrl`), which doubles as its opt-in.
+- **Over exec, not the API.** Linking over the API needs `access:write`, and a
+  pairing code `access:write` on the target: tokens that can mint any other.
+  The commands work on t3's data directory instead.
+- **Identity.** t3 knows a link by the target's environment ID, which the
+  operator reads from `server.getConfig`. An ID other than the one on record
+  is a pod on a fresh volume: its old link goes, a new one is made.
+- **Ownership.** `status.links` is a flat list on the linking set, not part of
+  `status.environments`: it has to outlive a pod's absence, or a link dropped
+  from the spec during a restart would stay for good.
+- **Cost.** A look is one exec per linking pod. `LinkChecks` holds it to one
+  every 4 minutes unless the pods or the spec changed, and errors are retried
+  at that pace. Links come last in a pass, after the readiness gates.
+- **Not seen:** a link revoked on the target. t3 lists it as reachable, which
+  only says that the target answers.
+
 ## Workflows
 
 A T3Workflow is one file, `k8s-<name>.ts`, in the workflows folder of the T3

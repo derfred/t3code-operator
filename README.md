@@ -6,6 +6,7 @@ A Kubernetes operator for [T3 Code](https://github.com/pingdotgg/t3code) environ
 - **Readiness**: pods (optionally) declare the readiness gate `t3code.derfred.com/content-ready` and become Ready only once all projects placed on them are present.
 - **Tasks**: manage scheduled tasks via the kubernetes manifest.
 - **Workflows**: put t3 workflow files on the pods from a `T3Workflow`, inline or from a ConfigMap (so from git), and turn t3's workflows on where they go.
+- **Links**: link the environments of one set to another's, so agents on one can work on the other.
 - **Failed clones**: broken git urls show up as `Error` in the environment's entry.
 
 The pods are managed by a StatefulSet, not the operator. Design and trade-offs: [docs/design.md](docs/design.md).
@@ -34,7 +35,7 @@ kubectl apply -f https://raw.githubusercontent.com/derfred/t3code-operator/v0.2.
 
 The manifest [`deploy/install.yaml`](deploy/install.yaml) sets up the
 namespace `t3code`, the three CustomResourceDefinitions, and the operator
-(ServiceAccount, Role, RoleBinding, Deployment). How the operator authenticates to the t3 pods is chosen per set (see [Auth](#auth)): with `File`, the default, it needs a token for each StatefulSet in Secret `t3code-operator-tokens`; with `Session`, it needs `session-auth.yaml` applied as well.
+(ServiceAccount, Role, RoleBinding, Deployment). How the operator authenticates to the t3 pods is chosen per set (see [Auth](#auth)): with `File`, the default, it needs a token for each StatefulSet in Secret `t3code-operator-tokens`; with `Session`, it needs `session-auth.yaml` applied as well, as do [Links](#links).
 
 For more customizability use the jsonnet library.  Vendor it at a release tag with jsonnet-bundler (`jb install github.com/derfred/t3code-operator/deploy/jsonnet@v0.2.1`), then:
 
@@ -71,6 +72,9 @@ spec:
   # worktreeCleanup:                # see Worktree cleanup
   #   mode: Custom                  # Off | Custom
   #   rules: { afterDays: 14, onMerge: true }
+  # linkUrl: https://{pod}.example.ts.net   # see Links
+  # links:
+  #   - environmentSetSelector: { matchLabels: { tier: team } }
 ---
 apiVersion: t3code.derfred.com/v1alpha1
 kind: T3Project
@@ -239,6 +243,58 @@ spec:
   `managesWorktreeCleanup: true`. A rule t3 refuses turns the set `Degraded`,
   with t3's reason in the environment's `message`.
 
+## Links
+
+A [linked environment](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md#link-another-environment)
+is another t3 that agents can start, message and hand over threads on. A
+T3EnvironmentSet's `links` link each of its pods to the pods of the sets it
+selects. Tested with t3 0.1.17.
+
+```yaml
+apiVersion: t3code.derfred.com/v1alpha1
+kind: T3EnvironmentSet
+metadata:
+  name: team
+  namespace: t3code
+  labels: { tier: team }
+spec:
+  statefulSet: t3code-team
+  linkUrl: https://{pod}.example.ts.net   # where the others reach these pods; {pod} is the pod's name
+  links:
+    - environmentSetSelector:             # the sets to link to; {} = every set with a linkUrl
+        matchLabels: { tier: team }       # this one's own other pods too, if it matches
+      access: full-access                 # read-only | approval-required (default) | auto-accept-edits | auto | full-access
+```
+
+- **One way.** `links` is what agents *here* may do *there*. For both ways,
+  both sets need it. The first entry that selects a set decides its access.
+- **Only sets with a `linkUrl` can be linked to.** t3 takes plain http only
+  for `*.ts.net` names and loopback. The pods must be able to reach each
+  other there: the operator opens no network policy and adds no DNS name.
+- **`full-access` is no boundary:** agents there and here can then do the same
+  things. Leave out sets that must stay apart.
+- **Needs pods/exec**, whatever the set's auth mode: apply `session-auth.yaml`
+  ([Auth](#session-each-pod-issues-the-operator-a-token)). The operator has the
+  target make a pairing code (`t3 auth pairing create`, one use, 5 minutes)
+  and the source link with it (`t3 environment link`). The code is an argument
+  of the exec, so it shows up in the API server's audit log if you keep one.
+- **Upkeep.** The operator looks at the links every few minutes, and makes
+  again what is missing, expired, or has another access or address, as well as
+  a link to a pod that came back on a fresh volume. t3's links last 30 days and
+  are extended by use; an unused one is renewed a week before its end.
+- **Removing** an entry, a `linkUrl` or a target set unlinks, and ends the
+  session on the other side if it answers. Deleting the *linking* set leaves
+  its links: remove its `links` first. Links made by hand are left alone,
+  unless `links` asks for the same one.
+- **Revoking** a link in the target's Settings → Sharing & access doesn't
+  stick or show: the operator sees that the target answers, not that it
+  refuses the link. Remove it from `links` instead. To repair one revoked by
+  accident, run `t3 environment unlink` on the linking pod; the operator links
+  again.
+- **Status.** `status.links` has each link's `phase` (`Linked`, `Waiting` for
+  a pod that is away, `Error`) and `message`. An `Error` turns the set
+  `Degraded`; it doesn't hold readiness.
+
 ## Workflows
 
 A [t3 workflow](https://github.com/pingdotgg/t3code/blob/main/docs/user/workflows.md)
@@ -321,7 +377,7 @@ spec:
   auth:
     mode: File          # File (the default) | Session
     # Session only:
-    container: t3       # the container t3 runs in (default t3)
+    container: t3       # the container t3 runs in (default t3); also for Links
     ttl: 7d             # each token's life: s, m, h or d (default 7d)
 ```
 
