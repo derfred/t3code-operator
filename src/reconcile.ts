@@ -10,6 +10,7 @@ import { posix } from 'node:path';
 import type { AuthSpec } from './auth.ts';
 import type { Clones } from './clones.ts';
 import type { Environment, Kube, Resource } from './kube.ts';
+import type { LinkSpec, LinkStatus } from './links.ts';
 import { matches, type LabelSelector } from './selector.ts';
 import type { T3, T3Project } from './t3.ts';
 import { syncWorktreeCleanup, type WorktreeCleanupSpec } from './worktreeCleanup.ts';
@@ -121,8 +122,15 @@ export interface ProjectStatus {
 
 export type ProjectResource = Resource<ProjectSpec, ProjectStatus>;
 export type EnvironmentSetResource = Resource<
-  { readonly statefulSet: string; readonly auth?: AuthSpec; readonly worktreeCleanup?: WorktreeCleanupSpec },
   {
+    readonly statefulSet: string;
+    readonly auth?: AuthSpec;
+    readonly worktreeCleanup?: WorktreeCleanupSpec;
+    readonly linkUrl?: string;
+    readonly links?: ReadonlyArray<LinkSpec>;
+  },
+  {
+    readonly links?: ReadonlyArray<LinkStatus> | null;
     readonly environments?: ReadonlyArray<{
       readonly name: string;
       readonly managesWorkflows?: boolean;
@@ -902,6 +910,7 @@ export async function reconcileEnvironmentSet(
       phase: 'Error',
       message: `StatefulSet ${cr.spec.statefulSet} not found`,
       environments: [],
+      links: cr.status?.links ?? null,
     });
     return;
   }
@@ -942,10 +951,14 @@ export async function reconcileEnvironmentSet(
       ...(worktreeCleanupError ? { message: worktreeCleanupError } : {}),
     });
   }
+  // The links (links.ts) are written after this, as of the last pass here: a
+  // change to them is another pass, which brings the phase in line.
+  for (const l of cr.status?.links ?? []) if (l.phase === 'Error') problems.push(`link ${l.from} → ${l.to}: ${l.message}`);
   await writeStatus(deps, 't3environmentsets', cr, {
     phase:
       problems.length > 0 ? 'Degraded' : environments.every((e) => e.ready && e.contentReady) ? 'Ready' : 'Progressing',
     message: problems[0] ?? null,
     environments,
+    links: cr.status?.links ?? null,
   });
 }
