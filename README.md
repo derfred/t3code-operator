@@ -432,15 +432,29 @@ needs no running server. It keeps the token in memory:
 
 - **One token per pod.** t3 signs it with a key in the pod's data directory
   (`~/.t3`), so only that pod accepts it. Any number of replicas works.
-- **Only the scopes it uses:** `orchestration:read`, `orchestration:operate`,
-  `settings:write`, `source-control:write`, `filesystem:read`, and
-  `terminal:operate` (saving workflow files, which are code the pod runs).
-  Under subject `t3code-operator`, in `t3 auth session list`.
-- **Renewed halfway through its `ttl`**, for a recreated pod, or when t3
-  refuses it (a replaced data directory). The operator then revokes the earlier
-  tokens with subject `t3code-operator`, including those an earlier run of the
-  operator left behind. Switching a set back to `File` leaves its last tokens
-  until they expire, or until `t3 auth session revoke`.
+- **Scopes follow the environment set.** Each pass combines the permissions
+  required by the resources selecting that set and by pending cleanup on its
+  pods. The same scopes apply to every pod in the set, even for a workflow
+  placed on just one. An idle set needs no token.
+- **Renewed when scopes change**, halfway through its `ttl`, for a recreated
+  pod, or when t3 refuses it (a replaced data directory). The operator revokes
+  superseded sessions under its subject `t3code-operator` and retires its last
+  session when no work remains. Revocation waits for running multi-repository
+  clones on that pod to finish. Switching a set back to `File` leaves its last
+  tokens until they expire, or until `t3 auth session revoke`.
+
+| Managed resource | Scopes used |
+|---|---|
+| Project and its scheduled tasks | `orchestration:read`, `orchestration:operate`, `source-control:write` |
+| Single-repository project (`spec.repository`) | Also `filesystem:read` to check the checkout |
+| Project settings or scripts | Also `settings:write` |
+| Environment set worktree cleanup | `orchestration:read`, `settings:write` |
+| Links from another set to this one | `orchestration:read` |
+| Workflow | `orchestration:read`, `settings:write`, `filesystem:read`, `terminal:operate` |
+
+Only saving and deleting workflow files requires `terminal:operate`. Those
+files are executable code. Anyone who can create a matching `T3Workflow`
+can cause the operator to request that permission on the set.
 
 The StatefulSet needs neither `T3CODE_AUTH_TOKEN_FILE` nor the `api-token`
 volume. The operator needs the right to exec into pods, which `install.yaml`
@@ -499,7 +513,9 @@ overrides, the task, the readiness gate, a spec change arriving through the
 watch within seconds, and no writes once settled. It then switches the set to
 `Session` auth and breaks the token file. A spec change still arrives, through
 a token the pod issued, and a recreated pod gets a new token with the old one
-revoked. Last come a failed clone, then archive and cleanup on deletion.
+revoked. Adding and removing a workflow grants and then drops `terminal:operate`.
+The test also covers a failed clone, archive and cleanup on deletion, and
+revocation of the final session.
 
 ```sh
 npm run e2e -- --operator-image ghcr.io/derfred/t3code-operator:0.2.1   # a released image

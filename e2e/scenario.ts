@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import type { FakeApiServer } from './fake-apiserver.ts';
 import type { T3 } from '../src/t3.ts';
-import { SESSION_SCOPES, SESSION_SUBJECT } from '../src/auth.ts';
+import { SESSION_SUBJECT } from '../src/auth.ts';
 
 export const NAMESPACE = 't3code';
 // The scenario's StatefulSet; the operator finds its token under this name.
@@ -163,7 +163,8 @@ export async function run({ api, t3, podIP, remote, workspace, exec, replaceFile
   assert.ok(api.requests.some((r) => r.method === 'EXEC' && r.path.includes('command=issue')), 'the token was issued through exec');
   const [session, ...more] = await operatorSessions(exec);
   assert.ok(session && more.length === 0, 'one operator session');
-  assert.deepEqual([...session.scopes].sort(), [...SESSION_SCOPES].sort());
+  const projectScopes = ['filesystem:read', 'orchestration:operate', 'orchestration:read', 'settings:write', 'source-control:write'];
+  assert.deepEqual([...session.scopes].sort(), projectScopes);
   step(`Session auth: a spec change reached t3 with a token the pod issued (session ${session.sessionId})`);
 
   // A recreated pod (new UID) gets a new token, and the old one is revoked.
@@ -209,6 +210,10 @@ workflow("e2e", { version: ${version}, payload: Schema.Struct({}) }, Effect.fn(f
   await until('the T3EnvironmentSet to record it turned workflows on', 15_000, () =>
     api.get(sets, 'e2e')?.status?.environments?.[0]?.managesWorkflows === true,
   );
+  await until('a single session with workflow permissions', 30_000, async () => {
+    const now = await operatorSessions(exec);
+    return now.length === 1 && now[0].scopes.includes('terminal:operate');
+  });
   step('T3Workflow Ready: workflows on, k8s-e2e.ts in t3');
 
   api.patch(configMaps, 'workflow-e2e', { data: { 'e2e.ts': source(2) } });
@@ -220,7 +225,12 @@ workflow("e2e", { version: ${version}, payload: Schema.Struct({}) }, Effect.fn(f
   await until('the T3Workflow to be gone', 30_000, () => api.get(workflows, 'e2e') === undefined);
   assert.equal(await definition(), undefined, 'k8s-e2e.ts removed');
   await until('workflows to be off again', 15_000, async () => (await workflowsEnabled()) === false);
-  step('deleting the T3Workflow removed its file and turned workflows off again');
+  const narrowed = await until('the workflow session to be replaced', 30_000, async () => {
+    const now = await operatorSessions(exec);
+    return now.length === 1 && !now[0].scopes.includes('terminal:operate') ? now[0] : undefined;
+  });
+  assert.deepEqual([...narrowed.scopes].sort(), projectScopes);
+  step('deleting the T3Workflow removed its file, disabled workflows and dropped terminal:operate');
 
   // A repository git can't clone: t3 reports the failure (read from its
   // clone stream), and the project turns Error without holding the gate.
@@ -263,5 +273,6 @@ workflow("e2e", { version: ${version}, payload: Schema.Struct({}) }, Effect.fn(f
   const archived = (await t3.listProjects()).find((p) => p.id === 'k8s-e2e');
   assert.ok(archived?.archivedAt, 'project archived on deletion');
   assert.equal(await overrideOf(t3, 'k8s-e2e'), undefined, 'overrides cleared on deletion');
-  step('deleting the T3Project archived it in t3, cleared its overrides, and released the finalizer');
+  await until('the unused session to be revoked', 30_000, async () => (await operatorSessions(exec)).length === 0);
+  step('deleting the T3Project archived it, cleared its overrides, released the finalizer and retired the last session');
 }

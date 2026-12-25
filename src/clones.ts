@@ -54,6 +54,13 @@ export class Clones {
     return this.#jobs.get(key(environment, destinationPath))?.job;
   }
 
+  running(podUID: string): boolean {
+    for (const { job } of this.#jobs.values()) {
+      if (job.podUID === podUID && job.phase === 'running') return true;
+    }
+    return false;
+  }
+
   forget(environment: string, destinationPath: string): void {
     this.#jobs.delete(key(environment, destinationPath));
   }

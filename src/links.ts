@@ -81,6 +81,11 @@ export class LinkChecks {
 // t3 keeps a link's addresses as origins, so this is one too.
 export const linkOrigin = (linkUrl: string, pod: string) => new URL(linkUrl.replaceAll('{pod}', pod)).origin;
 
+// The entry of `from` that links it to `to`, if one does: the first that
+// selects it decides the access.
+export const linkRule = (from: EnvironmentSetResource, to: EnvironmentSetResource): LinkSpec | undefined =>
+  to.spec.linkUrl ? from.spec.links?.find((l) => matches(l.environmentSetSelector, to.metadata.labels)) : undefined;
+
 export async function reconcileLinks(
   deps: Deps,
   cr: EnvironmentSetResource,
@@ -100,11 +105,10 @@ export async function reconcileLinks(
   }
   const t3 = (pod: string, ...args: string[]) => deps.kube.exec(pod, containers.get(pod) ?? DEFAULT_CONTAINER, ['t3', ...args]);
 
-  // The first entry that selects a set decides its access.
   const access = new Map<string, LinkAccess>();
   for (const r of resources) {
-    const rule = cr.spec.links?.find((l) => matches(l.environmentSetSelector, r.metadata.labels));
-    if (rule && r.spec.linkUrl) access.set(r.metadata.name, rule.access ?? DEFAULT_ACCESS);
+    const rule = linkRule(cr, r);
+    if (rule) access.set(r.metadata.name, rule.access ?? DEFAULT_ACCESS);
   }
   const targets: Target[] = resources.flatMap((r) => {
     const granted = access.get(r.metadata.name);

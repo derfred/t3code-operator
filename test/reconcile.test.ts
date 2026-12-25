@@ -857,9 +857,12 @@ describe('reconcileProject with repositories', () => {
     status = envStatus(kube, 'bugzoo-0');
     assert.equal(status.phase, 'Cloning');
     assert.equal(status.message, 'cloning web');
+    assert.equal(clones.running('uid-bugzoo-0'), true);
+    assert.equal(clones.running('another-pod'), false);
 
     t3.heldRepositoryClones.get('/workspace/infra/apps/web')!.resolve();
     await clones.settled();
+    assert.equal(clones.running('uid-bugzoo-0'), false);
     await reconcileProject(deps, observed(cr, kube), world());
     assert.equal(envStatus(kube, 'bugzoo-0').phase, 'Ready');
   });
