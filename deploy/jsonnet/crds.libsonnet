@@ -142,11 +142,23 @@ local task = {
         linkUrl: string('Where other environments reach this set’s, for links to them: {pod} becomes the pod’s name, as in https://{pod}.example.ts.net. t3 takes plain http only for *.ts.net names and loopback. Absent: no set can link to this one. See README.md, Links.') { pattern: '^https?://[^/?#@]+/?$' },
         links: {
           type: 'array',
+          maxItems: 64,
           description: 'Links from every environment of this set to those of others, so agents here can work there (t3’s linked environments). One way. Needs the pods/exec Role. Removing an entry removes its links. See README.md, Links.',
           items: {
             type: 'object',
-            required: ['environmentSetSelector'],
+            'x-kubernetes-validations': [
+              {
+                rule: 'has(self.environmentSetSelector) != has(self.url)',
+                message: 'give exactly one of environmentSetSelector and url',
+              },
+              {
+                rule: 'has(self.url) == has(self.tokenFile)',
+                message: 'url needs tokenFile, and only url has one',
+              },
+            ],
             properties: {
+              url: string('Instead of environmentSetSelector: one environment outside the cluster, by its https address, as the operator and these pods reach it. Needs tokenFile.') { pattern: '^https://[^/?#@]+/?$' },
+              tokenFile: string('For url: the name (not the content) of the file in the operator’s link token directory that holds a session token of that environment, with access:write and the scopes the access takes. See README.md, Links.') { pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*$' },
               environmentSetSelector: labelSelector('T3EnvironmentSets to link to, among those with a linkUrl. {}: all of them, and this set’s own other pods if it has one. The first entry that selects a set decides its access.'),
               access: enum(
                 ['read-only', 'approval-required', 'auto-accept-edits', 'auto', 'full-access'],

@@ -40,6 +40,16 @@ local version = (import 'version.json').version;
     tokenKey: 'token',
     tokenDir: '/etc/t3code/api',
 
+    // Session tokens of environments outside the cluster, for links to them
+    // (README.md, Links), mounted as <linkTokenDir>/<name>: the link's
+    // tokenFile. Each its own Secret, holding the token under tokenKey:
+    //   [{ name: 'laptop', secret: 't3code-link-laptop' }]
+    // By default, the keys of one Secret, named after the tokenFiles. All are
+    // optional: a link whose token is missing says so in its status.
+    linkTokens: [],
+    linkTokenSecret: $.config.name + '-link-tokens',
+    linkTokenDir: '/etc/t3code/links',
+
     // t3's port on every pod.
     port: 3773,
     // A pass on every watched change; these timers cover what no watch
@@ -155,6 +165,7 @@ local version = (import 'version.json').version;
                 env: [
                   { name: 'NAMESPACE', valueFrom: { fieldRef: { fieldPath: 'metadata.namespace' } } },
                   { name: 'T3CODE_API_TOKEN_DIR', value: cfg.tokenDir },
+                  { name: 'T3CODE_LINK_TOKEN_DIR', value: cfg.linkTokenDir },
                   { name: 'T3CODE_PORT', value: std.toString(cfg.port) },
                   { name: 'RESYNC_INTERVAL_SECONDS', value: std.toString(cfg.resyncIntervalSeconds) },
                   { name: 'CLONING_POLL_SECONDS', value: std.toString(cfg.cloningPollSeconds) },
@@ -165,7 +176,10 @@ local version = (import 'version.json').version;
                   capabilities: { drop: ['ALL'] },
                 },
                 resources: cfg.resources,
-                volumeMounts: [{ name: 'api-token', mountPath: cfg.tokenDir, readOnly: true }],
+                volumeMounts: [
+                  { name: 'api-token', mountPath: cfg.tokenDir, readOnly: true },
+                  { name: 'link-token', mountPath: cfg.linkTokenDir, readOnly: true },
+                ],
               }],
               volumes: [{
                 name: 'api-token',
@@ -181,6 +195,20 @@ local version = (import 'version.json').version;
                     sources: [
                       { secret: { name: t.secret, items: [{ key: cfg.tokenKey, path: t.statefulSet }] } }
                       for t in cfg.tokens
+                    ],
+                  },
+                }
+              ), {
+                name: 'link-token',
+              } + (
+                if std.length(cfg.linkTokens) == 0 then {
+                  secret: { secretName: cfg.linkTokenSecret, optional: true, defaultMode: 288 },
+                } else {
+                  projected: {
+                    defaultMode: 288,
+                    sources: [
+                      { secret: { name: t.secret, optional: true, items: [{ key: cfg.tokenKey, path: t.name }] } }
+                      for t in cfg.linkTokens
                     ],
                   },
                 }

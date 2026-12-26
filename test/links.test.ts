@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { LINK_CHECK_MS, LinkChecks, reconcileLinks } from '../src/links.ts';
+import { Unreachable } from '../src/remote.ts';
 import { World, type EnvironmentSetResource } from '../src/reconcile.ts';
 
 const DAY = 86_400_000;
@@ -15,6 +16,23 @@ class Cluster {
   writes = 0;
   checks = new LinkChecks();
   failLink: string | undefined;
+  // Outside the cluster: origin -> its environment.
+  outside = new Map<string, { id: string; up: boolean }>();
+  remotePairings: string[][] = [];
+  remote = {
+    environmentId: async (origin: string) => {
+      const env = this.outside.get(origin);
+      if (!env?.up) throw new Unreachable(`${origin} did not answer`);
+      return env.id;
+    },
+    createPairing: async (origin: string, tokenFile: string, access: string, label: string) => {
+      this.remotePairings.push([origin, tokenFile, access, label]);
+      return { id: 'r1', credential: 'REMOTE' };
+    },
+    revokePairing: async (origin: string, tokenFile: string, id: string) => {
+      this.remotePairings.push(['revoke', origin, tokenFile, id]);
+    },
+  };
 
   set(name: string, trust: string, spec: Record<string, unknown> = {}) {
     this.sets.push({
@@ -74,6 +92,8 @@ class Cluster {
     return 'Linked';
   };
   at(url: string) {
+    const outside = this.outside.get(url);
+    if (outside) return outside.up ? outside : undefined;
     return this.pods.get(new URL(url).hostname.split('.')[0]!);
   }
   async pass() {
@@ -89,6 +109,7 @@ class Cluster {
     );
     const deps: any = {
       now: () => this.now,
+      remote: this.remote,
       t3: (pod: string) => ({ call: async () => ({ environment: { environmentId: this.pods.get(pod)!.id } }) }),
       kube: {
         exec: this.exec,
@@ -238,5 +259,80 @@ describe('links', () => {
     await c.pass();
     assert.equal(c.status('a')[0]!.phase, 'Error');
     assert.match(c.status('a')[0]!.message!, /another environment answers there/);
+  });
+});
+
+describe('links to a url', () => {
+  const laptop = 'https://laptop.example.ts.net';
+  const entry = { url: `${laptop}/`, tokenFile: 'laptop' };
+  const toLaptop = async (links: any[] = [entry]) => {
+    const c = new Cluster().set('a', 'personal', { links }).set('b', 'personal');
+    c.outside.set(laptop, { id: 'id-laptop', up: true });
+    await c.pass();
+    return c;
+  };
+
+  it('links to it with a code from its API, and to no set', async () => {
+    const c = await toLaptop();
+    assert.deepEqual(c.links('a-0'), ['id-laptop approval-required']);
+    assert.deepEqual(c.remotePairings, [[laptop, 'laptop', 'approval-required', 'link from a-0']]);
+    assert.deepEqual(c.status('a'), [
+      { from: 'a-0', to: laptop, environmentSet: null, environmentId: 'id-laptop', access: 'approval-required', phase: 'Linked', message: null },
+    ]);
+    const writes = c.writes;
+    c.later();
+    await c.pass();
+    assert.equal(c.remotePairings.length, 1);
+    assert.equal(c.writes, writes);
+  });
+
+  it('goes with links to sets', async () => {
+    const c = await toLaptop([entry, ...toPersonal.links]);
+    assert.deepEqual(c.links('a-0'), ['id-b full-access', 'id-laptop approval-required']);
+  });
+
+  it('waits for a machine that is off, and keeps its link', async () => {
+    const c = await toLaptop();
+    c.outside.get(laptop)!.up = false;
+    c.later();
+    await c.pass();
+    assert.equal(c.status('a')[0]!.phase, 'Waiting');
+    assert.equal(c.status('a')[0]!.environmentId, 'id-laptop');
+    assert.deepEqual(c.links('a-0'), ['id-laptop approval-required']);
+    c.outside.get(laptop)!.up = true;
+    c.later();
+    await c.pass();
+    assert.equal(c.status('a')[0]!.phase, 'Linked');
+    assert.equal(c.remotePairings.length, 1, 'not linked again');
+  });
+
+  it('removes the link with its entry', async () => {
+    const c = await toLaptop();
+    c.spec('a', { links: undefined });
+    await c.pass();
+    assert.deepEqual(c.links('a-0'), []);
+    assert.deepEqual(c.status('a'), []);
+  });
+
+  it('revokes an unused code, and reports the failure without it', async () => {
+    const c = new Cluster().set('a', 'personal', { links: [entry] });
+    c.outside.set(laptop, { id: 'id-laptop', up: true });
+    c.failLink = 'refused';
+    await c.pass();
+    assert.equal(c.status('a')[0]!.phase, 'Error');
+    assert.match(c.status('a')[0]!.message!, /refused …/);
+    assert.deepEqual(c.remotePairings.at(-1), ['revoke', laptop, 'laptop', 'r1']);
+  });
+
+  it('does not let two entries for one environment undo each other', async () => {
+    const other = 'https://other.example.ts.net';
+    const c = new Cluster().set('a', 'personal', { links: [entry, { url: other, tokenFile: 'laptop' }] });
+    c.outside.set(laptop, { id: 'id-laptop', up: true }).set(other, { id: 'id-laptop', up: true });
+    await c.pass();
+    c.later();
+    await c.pass();
+    assert.deepEqual(c.pods.get('a-0')!.links[0].urls, [laptop]);
+    assert.equal(c.remotePairings.length, 1);
+    assert.match(c.status('a').find((l) => l.to === other)!.message!, /same environment/);
   });
 });

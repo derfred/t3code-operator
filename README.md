@@ -266,6 +266,41 @@ spec:
       access: full-access                 # read-only | approval-required (default) | auto-accept-edits | auto | full-access
 ```
 
+To link to an environment **outside the cluster**, such as the t3 on your
+laptop, give its address and a token instead of a selector:
+
+```yaml
+  links:
+    - url: https://laptop.example.ts.net
+      tokenFile: laptop                   # a key of Secret t3code-operator-link-tokens
+      access: approval-required
+```
+
+The operator can't exec there, so it asks t3 for each pairing code over HTTP,
+with a session token you issue on that machine:
+
+```sh
+t3 auth session issue --token-only --ttl 365d --label t3code-operator \
+  --scope access:write --scope orchestration:read --scope orchestration:operate > token
+kubectl -n t3code create secret generic t3code-operator-link-tokens --from-file=laptop=token
+rm token
+```
+
+`read-only` doesn't need `orchestration:operate`; `full-access` also needs
+`settings:write` and `source-control:write`.
+
+- **Guard the token.** Whatever the link's `access`, its holder can start
+  agents on that machine in any mode. Only the operator mounts it, not the
+  linking pods. Revoke it there under Settings → Sharing & access.
+- **Both must reach the `url`:** the operator to make the link, the linking
+  pods to use it. https only.
+- **A machine that is off** leaves its links `Waiting`, not `Error`.
+- **An expired token** breaks no link that is in use, only making and renewing
+  them. A replaced Secret needs no restart. In jsonnet, `linkTokens` takes a
+  Secret per token instead.
+
+For links of both kinds:
+
 - **One way.** `links` is what agents *here* may do *there*. For both ways,
   both sets need it. The first entry that selects a set decides its access.
 - **Only sets with a `linkUrl` can be linked to.** t3 takes plain http only
@@ -292,7 +327,7 @@ spec:
   accident, run `t3 environment unlink` on the linking pod; the operator links
   again.
 - **Status.** `status.links` has each link's `phase` (`Linked`, `Waiting` for
-  a pod that is away, `Error`) and `message`. An `Error` turns the set
+  a pod or machine that is away, `Error`) and `message`. An `Error` turns the set
   `Degraded`; it doesn't hold readiness.
 
 ## Workflows

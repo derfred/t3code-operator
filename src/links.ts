@@ -1,25 +1,31 @@
 // T3EnvironmentSet spec.links: links from each environment of the set to the
-// environments of other sets, so agents here can work there (t3's linked
-// environments). t3 keeps a link on the side that uses it, in its own
+// environments of other sets, or to one outside the cluster by its url, so
+// agents here can work there (t3's linked environments). t3 keeps a link on the side that uses it, in its own
 // database, and signs in to the other side with a one-time pairing code. The
 // operator runs t3's own commands for both, through pods/exec: they work on
-// t3's data directory, and need no scope the operator's API token lacks.
+// t3's data directory, and need no scope the operator's API token lacks. Only
+// for a url does it get the code over HTTP (remote.ts).
 //
 // Ownership: status.links records the links the operator keeps, with the
 // environment ID t3 knows each by. A link it didn't record, made by hand, is
 // left alone, unless spec.links asks for the same one: then it is adopted.
 
 import { DEFAULT_CONTAINER } from './auth.ts';
-import type { Environment } from './kube.ts';
 import { errorMessage, hash, type Deps, type EnvironmentSetResource, type World } from './reconcile.ts';
+import { Unreachable, type PairingCode, type Remote } from './remote.ts';
 import { matches, type LabelSelector } from './selector.ts';
 
 export type LinkAccess = 'read-only' | 'approval-required' | 'auto-accept-edits' | 'auto' | 'full-access';
 
+// Either environmentSetSelector, or url and tokenFile.
 export interface LinkSpec {
   // The sets to link to. {} matches every set, this one included (its other
   // pods). Only sets with a linkUrl can be linked to.
   readonly environmentSetSelector?: LabelSelector;
+  // One environment outside the cluster, and the file with a session token of
+  // it, in the operator's link token directory.
+  readonly url?: string;
+  readonly tokenFile?: string;
   readonly access?: LinkAccess;
 }
 
@@ -28,8 +34,10 @@ export const DEFAULT_ACCESS: LinkAccess = 'approval-required';
 
 export interface LinkStatus {
   readonly from: string;
+  // The pod linked to, or the origin of an entry's url.
   readonly to: string;
-  readonly environmentSet: string;
+  // null for a url.
+  readonly environmentSet: string | null;
   // t3's ID of the environment linked to; null until it is linked.
   readonly environmentId: string | null;
   readonly access: LinkAccess;
@@ -56,10 +64,18 @@ interface T3Link {
 }
 
 interface Target {
-  readonly env: Environment;
-  readonly environmentSet: string;
-  readonly url: string;
+  // As LinkStatus has it.
+  readonly to: string;
+  readonly environmentSet: string | null;
+  readonly origin: () => string;
   readonly access: LinkAccess;
+  // Whether it can be asked now. Of a url that shows when it is.
+  readonly ready: boolean;
+  // What a change of means looking at the links again.
+  readonly key: unknown;
+  readonly environmentId: () => Promise<string>;
+  readonly createPairing: (label: string) => Promise<PairingCode>;
+  readonly revokePairing: (id: string) => Promise<unknown>;
 }
 
 type Log = (message: string, fields: Record<string, unknown>) => void;
@@ -84,10 +100,10 @@ export const linkOrigin = (linkUrl: string, pod: string) => new URL(linkUrl.repl
 // The entry of `from` that links it to `to`, if one does: the first that
 // selects it decides the access.
 export const linkRule = (from: EnvironmentSetResource, to: EnvironmentSetResource): LinkSpec | undefined =>
-  to.spec.linkUrl ? from.spec.links?.find((l) => matches(l.environmentSetSelector, to.metadata.labels)) : undefined;
+  to.spec.linkUrl ? from.spec.links?.find((l) => l.url === undefined && matches(l.environmentSetSelector, to.metadata.labels)) : undefined;
 
 export async function reconcileLinks(
-  deps: Deps,
+  deps: Deps & { readonly remote: Remote },
   cr: EnvironmentSetResource,
   resources: ReadonlyArray<EnvironmentSetResource>,
   world: World,
@@ -114,12 +130,41 @@ export async function reconcileLinks(
     const granted = access.get(r.metadata.name);
     if (granted === undefined) return [];
     return (world.sets.find((s) => s.name === r.metadata.name)?.environments ?? []).map((env) => ({
-      env,
+      to: env.name,
       environmentSet: r.metadata.name,
-      url: r.spec.linkUrl!,
+      origin: () => linkOrigin(r.spec.linkUrl!, env.name),
       access: granted,
+      ready: env.ready,
+      key: [env.uid, env.ready, r.spec.linkUrl],
+      environmentId: async () => {
+        const config: any = await deps.t3(env.name).call('server.getConfig', {});
+        const environmentId = config?.environment?.environmentId;
+        if (typeof environmentId !== 'string') throw new Error(`${env.name} did not say its environment ID`);
+        return environmentId;
+      },
+      createPairing: (label) => createPodPairing(t3, env.name, label),
+      revokePairing: (id) => t3(env.name, 'auth', 'pairing', 'revoke', id),
     }));
   });
+  for (const { url, tokenFile, access: granted } of cr.spec.links ?? []) {
+    if (url === undefined) continue;
+    const origin = new URL(url).origin;
+    // The first entry decides here too.
+    if (targets.some((t) => t.to === origin)) continue;
+    const file = tokenFile ?? '';
+    const wantedAccess = granted ?? DEFAULT_ACCESS;
+    targets.push({
+      to: origin,
+      environmentSet: null,
+      origin: () => origin,
+      access: wantedAccess,
+      ready: true,
+      key: file,
+      environmentId: () => deps.remote.environmentId(origin),
+      createPairing: (label) => deps.remote.createPairing(origin, file, wantedAccess, label),
+      revokePairing: (id) => deps.remote.revokePairing(origin, file, id),
+    });
+  }
 
   const now = deps.now();
   // Those of a pod that is away stay on record: its links are on its volume,
@@ -128,17 +173,17 @@ export async function reconcileLinks(
   const checked: Array<readonly [string, string]> = [];
   for (const env of environments) {
     const before = previous.filter((l) => l.from === env.name);
-    const wanted = targets.filter((t) => t.env.name !== env.name);
+    const wanted = targets.filter((t) => t.to !== env.name);
     const key = hash([
       env.uid,
-      wanted.map((t) => [t.env.name, t.env.uid, t.env.ready, t.environmentSet, t.url, t.access]),
+      wanted.map((t) => [t.to, t.environmentSet, t.access, t.key]),
       [...access],
     ]);
     if (!env.ready || (wanted.length === 0 && before.length === 0) || !checks.due(env.name, key, now)) {
       next.push(...before);
       continue;
     }
-    next.push(...(await syncEnvironment(deps, t3, env.name, wanted, before, access, now, log)));
+    next.push(...(await syncEnvironment(t3, env.name, wanted, before, access, now, log)));
     checked.push([env.name, key]);
   }
 
@@ -153,7 +198,7 @@ export async function reconcileLinks(
 const inOrder = (l: LinkStatus): LinkStatus => ({
   from: l.from,
   to: l.to,
-  environmentSet: l.environmentSet,
+  environmentSet: l.environmentSet ?? null,
   environmentId: l.environmentId ?? null,
   access: l.access,
   phase: l.phase,
@@ -162,7 +207,6 @@ const inOrder = (l: LinkStatus): LinkStatus => ({
 
 // Brings the links of one ready environment in line; what to record of them.
 async function syncEnvironment(
-  deps: Deps,
   t3: (pod: string, ...args: string[]) => Promise<string>,
   from: string,
   wanted: ReadonlyArray<Target>,
@@ -179,7 +223,7 @@ async function syncEnvironment(
   };
   const record = (t: Target, environmentId: string | null, phase: LinkStatus['phase'], message: string | null = null): LinkStatus => ({
     from,
-    to: t.env.name,
+    to: t.to,
     environmentSet: t.environmentSet,
     environmentId,
     access: t.access,
@@ -194,8 +238,8 @@ async function syncEnvironment(
     // Nothing is known of any link: what was recorded has to stay so.
     const message = errorMessage(error);
     return [
-      ...before.filter((l) => !wanted.some((t) => t.env.name === l.to)).map((l) => ({ ...inOrder(l), phase: 'Error' as const, message })),
-      ...wanted.map((t) => record(t, before.find((l) => l.to === t.env.name)?.environmentId ?? null, 'Error', message)),
+      ...before.filter((l) => !wanted.some((t) => t.to === l.to)).map((l) => ({ ...inOrder(l), phase: 'Error' as const, message })),
+      ...wanted.map((t) => record(t, before.find((l) => l.to === t.to)?.environmentId ?? null, 'Error', message)),
     ];
   }
   const linked = (environmentId: string | null) => links.find((l) => l.environmentId === environmentId);
@@ -204,21 +248,28 @@ async function syncEnvironment(
   // Linked in this pass: confirmed with a second listing, below.
   const fresh: Array<{ readonly target: Target; readonly environmentId: string }> = [];
   const kept = new Set<string>();
+  // Environment ID -> the target it is, of those that answered.
+  const claimed = new Map<string, string>();
   for (const target of wanted) {
-    const to = target.env.name;
+    const to = target.to;
     const known = before.find((l) => l.to === to)?.environmentId ?? null;
     if (known) kept.add(known);
-    if (!target.env.ready) {
+    if (!target.ready) {
       result.push(record(target, known, 'Waiting', `${to} is not ready`));
       continue;
     }
     // The ID on record for as long as its link may be there.
     let recorded = known;
     try {
-      const origin = linkOrigin(target.url, to);
-      const config: any = await deps.t3(to).call('server.getConfig', {});
-      const environmentId = config?.environment?.environmentId;
-      if (typeof environmentId !== 'string') throw new Error(`${to} did not say its environment ID`);
+      const origin = target.origin();
+      const environmentId = await target.environmentId();
+      // t3 has one link per environment: two entries would undo each other's.
+      const other = claimed.get(environmentId);
+      if (other !== undefined) {
+        recorded = null;
+        throw new Error(`${to} is the same environment as ${other}, which is linked already`);
+      }
+      claimed.set(environmentId, to);
       kept.add(environmentId);
       // Another ID than on record: the pod came back on a fresh volume.
       if (known && known !== environmentId) {
@@ -233,7 +284,7 @@ async function syncEnvironment(
         result.push(
           link.status === 'reachable'
             ? record(target, environmentId, 'Linked')
-            : record(target, environmentId, 'Error', `${from} gets no answer from ${to} at ${origin}`),
+            : record(target, environmentId, 'Error', target.environmentSet === null ? `${from} gets no answer from ${to}` : `${from} gets no answer from ${to} at ${origin}`),
         );
         continue;
       }
@@ -242,20 +293,21 @@ async function syncEnvironment(
         await unlink(environmentId, to);
         recorded = null;
       }
-      await pair(t3, from, to, origin, target.access);
+      await pair(t3, from, target);
       log('linked an environment', { from, to, environmentId, access: target.access });
       fresh.push({ target, environmentId });
     } catch (error) {
-      result.push(record(target, recorded, 'Error', errorMessage(error)));
+      // One outside the cluster comes and goes: its link waits for it.
+      result.push(record(target, recorded, error instanceof Unreachable ? 'Waiting' : 'Error', errorMessage(error)));
     }
   }
 
   // No longer wanted: the set isn't selected any more, or is gone. A pod
   // that is merely away keeps its link, until that has expired.
   for (const old of before) {
-    if (wanted.some((t) => t.env.name === old.to)) continue;
+    if (wanted.some((t) => t.to === old.to)) continue;
     const link = linked(old.environmentId);
-    if (access.has(old.environmentSet) && old.to !== from && link && link.status !== 'expired') {
+    if (old.environmentSet && access.has(old.environmentSet) && old.to !== from && link && link.status !== 'expired') {
       result.push({ ...inOrder(old), phase: 'Waiting', message: `${old.to} is not running` });
       continue;
     }
@@ -281,7 +333,7 @@ async function syncEnvironment(
         ok
           ? record(target, environmentId, 'Linked')
           : after
-            ? record(target, null, 'Error', `${linkOrigin(target.url, target.env.name)} is not ${target.env.name}: another environment answers there`)
+            ? record(target, null, 'Error', target.environmentSet === null ? `${from} reached another environment at ${target.to} than the operator did` : `${target.origin()} is not ${target.to}: another environment answers there`)
             : record(target, environmentId, 'Error', failure),
       );
     }
@@ -289,23 +341,23 @@ async function syncEnvironment(
   return result.sort((a, b) => (a.to < b.to ? -1 : a.to > b.to ? 1 : 0));
 }
 
-// Links `from` to `to` with a pairing code `to` makes for it: good for one
-// use, and for five minutes. It is an argument of the exec, so an API server
-// that audits requests logs it; by then it is used, or revoked here.
-async function pair(
-  t3: (pod: string, ...args: string[]) => Promise<string>,
-  from: string,
-  to: string,
-  origin: string,
-  access: LinkAccess,
-): Promise<void> {
-  const issued = JSON.parse(await t3(to, 'auth', 'pairing', 'create', '--json', '--ttl', PAIRING_TTL, '--label', `link from ${from}`));
-  if (typeof issued?.credential !== 'string') throw new Error(`${to}: unexpected answer from t3 auth pairing create`);
+// A pairing code from a pod. A url's come from remote.ts.
+async function createPodPairing(t3: (pod: string, ...args: string[]) => Promise<string>, pod: string, label: string): Promise<PairingCode> {
+  const issued = JSON.parse(await t3(pod, 'auth', 'pairing', 'create', '--json', '--ttl', PAIRING_TTL, '--label', label));
+  if (typeof issued?.credential !== 'string') throw new Error(`${pod}: unexpected answer from t3 auth pairing create`);
+  return { id: typeof issued.id === 'string' ? issued.id : undefined, credential: issued.credential };
+}
+
+// Links `from` to the target with a pairing code the target makes for it: good
+// for one use, and for five minutes. It is an argument of the exec, so an API
+// server that audits requests logs it; by then it is used, or revoked here.
+async function pair(t3: (pod: string, ...args: string[]) => Promise<string>, from: string, target: Target): Promise<void> {
+  const issued = await target.createPairing(`link from ${from}`);
   try {
-    await t3(from, 'environment', 'link', origin, '--access', access, '--pairing-code', issued.credential);
+    await t3(from, 'environment', 'link', target.origin(), '--access', target.access, '--pairing-code', issued.credential);
   } catch (error) {
     // Best effort: it may be used already, and expires either way.
-    if (typeof issued.id === 'string') await t3(to, 'auth', 'pairing', 'revoke', issued.id).catch(() => undefined);
+    if (issued.id !== undefined) await target.revokePairing(issued.id).catch(() => undefined);
     throw new Error(errorMessage(error).replaceAll(issued.credential, '…'));
   }
 }
