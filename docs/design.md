@@ -317,6 +317,14 @@ follows `deletionPolicy`:
 - **Over exec, not the API.** Linking over the API needs `access:write`, and a
   pairing code `access:write` on the target: tokens that can mint any other.
   The commands work on t3's data directory instead.
+- **Outside the cluster** (`url`, `src/remote.ts`) there is nothing to exec
+  into, so the pairing code comes from t3's API, with a token that has
+  `access:write` there. A pairing code in the Secret wouldn't do: it works
+  once and is short-lived, and each linking pod needs its own, again at each
+  renewal. The token is a file in the operator's pod, like the `File` ones, so
+  the operator still has no rights over Secrets. The request is the
+  operator's own, not an exec in the linking pod, whose agents could read the
+  token there.
 - **Identity.** t3 knows a link by the target's environment ID, which the
   operator reads from `server.getConfig`. An ID other than the one on record
   is a pod on a fresh volume: its old link goes, a new one is made.

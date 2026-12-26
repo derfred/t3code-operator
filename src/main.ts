@@ -22,6 +22,7 @@ import {
   type PlacedSet,
   type ProjectResource,
 } from './reconcile.ts';
+import { makeRemote } from './remote.ts';
 import { sessionScopes, type Scope } from './scopes.ts';
 import { makeT3, type T3 } from './t3.ts';
 import { Trigger, watch } from './watch.ts';
@@ -37,6 +38,9 @@ const namespace = required('NAMESPACE');
 // File auth: one token per StatefulSet: t3 pods of different sets accept
 // different tokens, each in a file named after its StatefulSet.
 const tokenDir = required('T3CODE_API_TOKEN_DIR');
+// Links to environments outside the cluster: a session token of each, in a
+// file named by the link's tokenFile.
+const remote = makeRemote(process.env.T3CODE_LINK_TOKEN_DIR ?? '/etc/t3code/links');
 const port = process.env.T3CODE_PORT ?? '3773';
 const resyncMs = Number(process.env.RESYNC_INTERVAL_SECONDS ?? '300') * 1000;
 const cloningPollMs = Number(process.env.CLONING_POLL_SECONDS ?? '5') * 1000;
@@ -121,6 +125,7 @@ async function pass(): Promise<boolean> {
       // Not closed with the pass: Clones closes it when its clone ends.
       connect,
       clones,
+      remote,
       now: () => new Date(),
     };
 

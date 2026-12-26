@@ -121,9 +121,21 @@ spec:
                             type: "string"
                           type: "object"
                       type: "object"
-                  required:
-                  - "environmentSetSelector"
+                    tokenFile:
+                      description: "For url: the name (not the content) of the file in the operator’s link token directory that holds a session token of that environment, with access:write and the scopes the access takes. See README.md, Links."
+                      pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                      type: "string"
+                    url:
+                      description: "Instead of environmentSetSelector: one environment outside the cluster, by its https address, as the operator and these pods reach it. Needs tokenFile."
+                      pattern: "^https://[^/?#@]+/?$"
+                      type: "string"
                   type: "object"
+                  x-kubernetes-validations:
+                  - message: "give exactly one of environmentSetSelector and url"
+                    rule: "has(self.environmentSetSelector) != has(self.url)"
+                  - message: "url needs tokenFile, and only url has one"
+                    rule: "has(self.url) == has(self.tokenFile)"
+                maxItems: 64
                 type: "array"
               statefulSet:
                 description: "The StatefulSet whose pods are this set’s environments."
@@ -615,6 +627,8 @@ spec:
               fieldPath: "metadata.namespace"
         - name: "T3CODE_API_TOKEN_DIR"
           value: "/etc/t3code/api"
+        - name: "T3CODE_LINK_TOKEN_DIR"
+          value: "/etc/t3code/links"
         - name: "T3CODE_PORT"
           value: "3773"
         - name: "RESYNC_INTERVAL_SECONDS"
@@ -640,6 +654,9 @@ spec:
         - mountPath: "/etc/t3code/api"
           name: "api-token"
           readOnly: true
+        - mountPath: "/etc/t3code/links"
+          name: "link-token"
+          readOnly: true
       securityContext:
         fsGroup: 1000
         runAsGroup: 1000
@@ -654,3 +671,8 @@ spec:
           defaultMode: 288
           optional: true
           secretName: "t3code-operator-tokens"
+      - name: "link-token"
+        secret:
+          defaultMode: 288
+          optional: true
+          secretName: "t3code-operator-link-tokens"
